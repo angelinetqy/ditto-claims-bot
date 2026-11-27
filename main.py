@@ -166,6 +166,7 @@ def db():
     ensure_column(conn, "posts", "offers_enabled", "INTEGER DEFAULT 0")
     ensure_column(conn, "posts", "sold_out", "INTEGER DEFAULT 0")
     ensure_column(conn, "posts", "last_caption", "TEXT")
+    ensure_column(conn, "invoices", "order_notified", "INTEGER DEFAULT 0")
     return conn
 
 
@@ -276,7 +277,7 @@ DRAFT_STATUS = """
 query($id: ID!) {
   draftOrder(id: $id) {
     status
-    order { id name displayFinancialStatus }
+    order { id name displayFinancialStatus totalPriceSet { shopMoney { amount } } }
   }
 }
 """
@@ -1661,7 +1662,7 @@ async def create_invoice(bot, uid: int):
         conn.close()
 
 
-async def finish_paid(bot, inv_id: int):
+async def finish_paid(bot, inv_id: int, order: dict | None = None):
     conn = db()
     inv = conn.execute(
         "SELECT user_name, chat_id, status FROM invoices WHERE id=?", (inv_id,)
@@ -1669,12 +1670,37 @@ async def finish_paid(bot, inv_id: int):
     if not inv or inv[2] == "paid":
         conn.close()
         return
+    items = conn.execute(
+        "SELECT title, price, qty FROM claims WHERE invoice_id=? ORDER BY id", (inv_id,)
+    ).fetchall()
     conn.execute("UPDATE invoices SET status='paid' WHERE id=?", (inv_id,))
     conn.execute("UPDATE claims SET status='paid' WHERE invoice_id=?", (inv_id,))
     conn.commit()
     conn.close()
-    await safe_dm(bot, inv[1], "✅ Payment received! Thank you 💜 We'll pack your order soon.")
-    await notify_admins(bot, f"✅ {inv[0]} paid.")
+    name, chat_id = inv[0], inv[1]
+
+    order_name = (order or {}).get("name")
+    try:  # what the buyer actually paid in Shopify (includes delivery)
+        total = float(order["totalPriceSet"]["shopMoney"]["amount"])
+    except Exception:
+        total = sum(p * q for _, p, q in items)
+    order_txt = f" for order {order_name}" if order_name else ""
+    lines = "\n".join(f"{q}× {t} — ${p * q:.2f}" for t, p, q in items)
+    text = f"✅ Payment received{order_txt}!\n"
+    if lines:
+        text += f"{lines}\n"
+    text += f"Total paid: ${total:.2f}\n"
+    text += "Thank you 💜 We'll pack your order soon."
+
+    delivered = await safe_dm(bot, chat_id, text)
+    if delivered:
+        await notify_admins(bot, f"✅ {name} paid{order_txt}. Buyer notified 💌")
+    else:
+        await notify_admins(
+            bot,
+            f"✅ {name} paid{order_txt}.\n⚠️ Couldn't message them (they may have blocked "
+            f"or deleted the bot). Please let them know yourself.",
+        )
 
 
 async def finish_expired(bot, inv_id: int, delete_draft: bool, reason: str):
@@ -1731,17 +1757,30 @@ async def expire_unstarted(bot):
 async def check_invoices(bot):
     conn = db()
     rows = conn.execute(
-        "SELECT id, user_name, chat_id, draft_id, created_at, reminded, alerted "
+        "SELECT id, user_name, chat_id, draft_id, created_at, reminded, alerted, order_notified "
         "FROM invoices WHERE status='sent'"
     ).fetchall()
     conn.close()
-    for inv_id, name, chat_id, draft_id, created, reminded, alerted in rows:
+    for inv_id, name, chat_id, draft_id, created, reminded, alerted, order_notified in rows:
         try:
             draft = await get_draft(draft_id)
             order = draft["order"] if draft else None
             if order and order["displayFinancialStatus"] == "PAID":
-                await finish_paid(bot, inv_id)
+                await finish_paid(bot, inv_id, order)
                 continue
+            if order and not order_notified:
+                # buyer just checked out -> tell them their order number
+                conn = db()
+                conn.execute("UPDATE invoices SET order_notified=1 WHERE id=?", (inv_id,))
+                conn.commit()
+                conn.close()
+                await safe_dm(
+                    bot,
+                    chat_id,
+                    f"🛒 Order {order['name']} received!\n\n"
+                    f"Please allow us up to {CONFIRM_WINDOW_HOURS} hours to verify your payment. "
+                    f"We'll message you here once your payment is confirmed 💜 Thank you!",
+                )
             age = now() - created
             if order is None:
                 # buyer hasn't checked out yet
@@ -1852,7 +1891,7 @@ async def on_admin_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             errs = d["orderMarkAsPaid"]["userErrors"]
             if errs:
                 raise RuntimeError(errs)
-            await finish_paid(ctx.bot, inv_id)
+            await finish_paid(ctx.bot, inv_id, order)
             await q.edit_message_text(f"✅ Marked {name}'s order as paid.")
         else:
             d = await shopify.gql(ORDER_CANCEL, {"orderId": order["id"]})
