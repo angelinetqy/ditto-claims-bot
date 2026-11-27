@@ -231,8 +231,9 @@ class Shopify:
 shopify = Shopify()
 
 PRODUCTS_QUERY = """
-query($q: String!) {
-  products(first: 50, query: $q, sortKey: CREATED_AT, reverse: false) {
+query($q: String!, $after: String) {
+  products(first: 50, after: $after, query: $q, sortKey: CREATED_AT, reverse: false) {
+    pageInfo { hasNextPage endCursor }
     nodes {
       id
       title
@@ -338,9 +339,18 @@ def natural_key(title: str):
 
 
 async def fetch_sale_products():
-    data = await shopify.gql(PRODUCTS_QUERY, {"q": f"tag:{SALE_TAG} AND status:active"})
+    nodes, after = [], None
+    while True:  # Shopify sends 50 at a time, so keep asking until we have them all
+        data = await shopify.gql(
+            PRODUCTS_QUERY, {"q": f"tag:{SALE_TAG} AND status:active", "after": after}
+        )
+        nodes += data["products"]["nodes"]
+        page = data["products"]["pageInfo"]
+        if not page["hasNextPage"]:
+            break
+        after = page["endCursor"]
     items = []
-    for p in data["products"]["nodes"]:
+    for p in nodes:
         if not p["variants"]["nodes"]:
             continue
         items.append(
